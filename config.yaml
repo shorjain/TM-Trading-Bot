@@ -6,11 +6,10 @@
 #   Rules: no self-trading; <= 30% of volume with any single counterparty; one entrant.
 
 # Books quoted every run. The book of the day is added automatically if missing.
-# NVDAC + METAC carried ~80% of volume on day 1; PLTRC is the next most active.
-books:
-  - NVDAC
-  - METAC
-  - PLTRC
+# TAKER-FIRST MODE: an empty list (with taker.enabled) means NO maker quoting at all. Every
+# competition book, including the book of the day, is traded only by taker round trips
+# (see taker.extra_books), and any leftover shares are flattened by taker sells.
+books: []
 
 # Today's 2x book from Discord. The running bot re-reads this every minute, so you can
 # change it overnight without restarting. `--book-of-day` on the command line overrides it.
@@ -87,7 +86,7 @@ market:
   dead_book_secs: 1800
 
 risk:
-  daily_max_loss_usd: 20.0   # realized + unrealized since 00:00 ET; persisted across restarts
+  daily_max_loss_usd: 35.0   # realized + unrealized since 00:00 ET; persisted across restarts
   round_max_loss_usd: 150.0  # whole round; persisted across restarts
   max_book_spread_bps: 250   # ignore books wider than this
   max_fair_mid_gap_bps: 150  # sit out if fair value and mid disagree this much
@@ -105,16 +104,19 @@ risk:
 taker:
   enabled: true
   max_spread_bps: 10          # only cross when the spread is at most this
-  daily_cost_budget_usd: 10.0 # hard cap on taker round-trip losses per ET day
+  daily_cost_budget_usd: 25.0 # hard cap on taker round-trip losses per ET day
   max_trade_usd: 40.0         # per round trip notional cap
   min_trade_usd: 2.0          # don't bother below this
   prefer_book_of_the_day: true  # 2x points halves the cost per point
   book_cooldown_secs: 20      # min seconds between round trips on a book we QUOTE (lets maker quotes rest)
   # Also take round trips on these competition books even though we don't quote them. No
-  # orders of ours to clear first, so trips are quick and don't cost queue position. Any
-  # leftover shares are quoted sell-only until we're flat.
-  extra_books: [AMZNC, TSLAC, AAPLC, GOOGLC, MSFTC, MUC, SPCXC, SNDKC, MSTRC]
+  # orders of ours to clear first, so trips are quick and don't cost queue position. Leftover
+  # shares: in taker-first mode (books: []) they're flattened with taker sells at the bid;
+  # otherwise they're quoted sell-only until we're flat. Leftovers under the $1 exchange
+  # minimum are dust: they can't be sold, so they're ignored.
+  extra_books: [NVDAC, METAC, PLTRC, AMZNC, TSLAC, AAPLC, GOOGLC, MSFTC, MUC, SPCXC, SNDKC, MSTRC]
   extra_book_cooldown_secs: 5
+  sell_retries: 2             # if the sell leg doesn't fully fill, retry the rest at a fresh bid
   fill_wait_secs: 2.5         # how long a taker leg may rest before the remainder is cancelled
   cancel_confirm_secs: 6.0    # self-trade guard: wait this long for our cancels to be confirmed
 

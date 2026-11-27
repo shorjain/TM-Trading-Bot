@@ -22,7 +22,7 @@ from .analytics import FlowTracker, Markouts, VolGuard
 from .client import ApiError
 from .config import Config, read_book_of_the_day
 from .executor import OPEN, LiveOrder
-from .increments import tick_for
+from .increments import meets_min_notional, round_qty, tick_for
 from .keepawake import KeepAwake
 from .ledger import Ledger, today_start_utc
 from .market import Book, MarketFeed
@@ -195,9 +195,24 @@ class Bot:
         return True
 
     # ------------------------------------------------------------------ planning
+    def leftover(self, book: str, price: Decimal | None = None) -> Decimal:
+        """Shares we hold on `book` that can actually be sold: rounded to the lot and worth at
+        least the $1 exchange minimum at `price` (default: the book's mark). Anything smaller is
+        dust, which can't be sold, so it must not block round trips or trigger sell quotes."""
+        b = self.books_now.get(book)
+        price = price or self.marks.get(book) or (b and (b.bid or b.mid))
+        qty = self.ex.total_holding(book)
+        if not price or qty <= 0:
+            return D(0)
+        qty = round_qty(qty, price)
+        return qty if meets_min_notional(qty, price) else D(0)
+
     def _sell_only_books(self) -> list[str]:
-        """Taker-only books where a round trip left shares behind: quote asks until flat."""
-        return [b for b in self.cfg.taker_only_books() if self.ex.total_holding(b) > 0]
+        """Taker-only books where a round trip left shares behind: quote asks until flat.
+        Not in taker-first mode, where leftovers are flattened by taker sells instead."""
+        if self.cfg.taker_first():
+            return []
+        return [b for b in self.cfg.taker_only_books() if self.leftover(b) > 0]
 
     def _priority_books(self) -> list[str]:
         books = self.cfg.all_books() + self._sell_only_books()

@@ -76,6 +76,7 @@ class TakerCfg:
     book_cooldown_secs: float = 20.0
     extra_books: list = field(default_factory=list)
     extra_book_cooldown_secs: float = 5.0
+    sell_retries: int = 2
     fill_wait_secs: float = 2.5
     cancel_confirm_secs: float = 6.0
 
@@ -123,8 +124,15 @@ class Config:
     pace: PaceCfg = field(default_factory=PaceCfg)
     path: Path | None = None
 
+    def taker_first(self) -> bool:
+        """Taker-first mode: taker enabled and no quoted books -> no maker quotes at all."""
+        return self.taker.enabled and not self.books
+
     def all_books(self) -> list[str]:
-        """Configured books plus the book of the day (first, so it gets priority)."""
+        """Quoted books: configured books plus the book of the day (first, so it gets priority).
+        Empty in taker-first mode (the book of the day is then a taker-only book)."""
+        if self.taker_first():
+            return []
         out = list(self.books)
         if self.book_of_the_day:
             if self.book_of_the_day in out:
@@ -137,7 +145,11 @@ class Config:
         if not self.taker.enabled:
             return []
         quoted = set(self.all_books())
-        return [str(b).upper() for b in self.taker.extra_books if str(b).upper() not in quoted]
+        out = [str(b).upper() for b in self.taker.extra_books if str(b).upper() not in quoted]
+        botd = self.book_of_the_day
+        if self.taker_first() and botd and botd not in out:
+            out.insert(0, botd)
+        return out
 
     def feed_books(self) -> list[str]:
         return self.all_books() + self.taker_only_books()

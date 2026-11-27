@@ -504,3 +504,89 @@ def test_taker_trades_extra_books_and_leftovers_are_sell_only(cfg):
     amz = [a for a in acts if a.book == "AMZNC" and a.kind == "place"]
     assert amz and all(a.side == "sell" for a in amz)
     assert "AMZNC" not in bot.taker.candidates(books)
+
+
+# ================= taker-first mode: no maker quotes, leftover flatten, sell retries, dust =================
+def taker_first_bot(cfg, books, ex, tag):
+    cfg.books = []
+    cfg.taker.enabled = True
+    cfg.taker.extra_books = list(books)
+    cfg.taker.fill_wait_secs = 0.2
+    cfg.taker.cancel_confirm_secs = 0.3
+    cfg.taker.extra_book_cooldown_secs = 0
+    Ledger(path=f"/tmp/tmbot-{tag}.jsonl").path.unlink(missing_ok=True)
+    bot = Bot(cfg, fake_feed(books), ex, Ledger(path=f"/tmp/tmbot-{tag}.jsonl"), "t", log=lambda *_: None,
+              log_dir=f"/tmp/tmbot-{tag}-logs")
+    bot.books_now = books
+    return bot
+
+
+def test_config_yaml_is_taker_first_on_all_12_books():
+    c = load_config("config.yaml")
+    assert c.books == [] and c.taker_first() and c.all_books() == []
+    assert len(c.taker_only_books()) == 12 and {"NVDAC", "METAC", "PLTRC"} <= set(c.taker_only_books())
+    assert c.taker.daily_cost_budget_usd == D(25) and c.risk.daily_max_loss_usd == D(35)
+    assert c.taker.max_spread_bps == D(10)
+
+
+def test_taker_first_quotes_nothing_and_botd_is_taker_only(cfg):
+    books = {"NVDAC": book(sym="NVDAC", bid="100.00", ask="100.05", ref="100.02"),
+             "AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "tf1")
+    cfg.book_of_the_day = "METAC"
+    assert cfg.all_books() == [] and cfg.taker_only_books()[0] == "METAC"
+    bot.ex.holdings["AMZNC"] = D("0.05")                       # leftover: no sell-only maker quote either
+    assert [a for a in bot.plan(books) if a.kind == "place"] == []
+
+
+def test_dust_does_not_block_round_trips(cfg):
+    books = {"AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "tf2")
+    bot.ex.holdings["AMZNC"] = D("0.001")                      # $0.20: below the $1 minimum
+    assert bot.leftover("AMZNC") == 0
+    assert bot.taker.candidates(books) == ["AMZNC"]
+    bot.ex.holdings["AMZNC"] = D("0.05")                       # $10: a real leftover blocks new trips
+    assert bot.taker.candidates(books) == []
+
+
+def test_leftover_is_flattened_with_a_taker_sell(cfg):
+    books = {"AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "tf3")
+    ex.holdings["AMZNC"] = D("0.05")
+    assert bot.taker.maybe_trade(books)                        # flattens instead of a new round trip
+    sells = [f for f in bot.ledger.fills if f.side == "sell"]
+    assert sells and not any(f.maker for f in sells)
+    assert bot.leftover("AMZNC") == 0
+    assert not any(f.side == "buy" for f in bot.ledger.fills)
+
+
+def test_flatten_runs_even_with_budget_used_up(cfg):
+    books = {"AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "tf4")
+    bot.taker._spent = cfg.taker.daily_cost_budget_usd
+    ex.holdings["AMZNC"] = D("0.05")
+    assert bot.taker.maybe_trade(books) and bot.leftover("AMZNC") == 0
+
+
+def test_sell_leg_retries_after_a_failure(cfg):
+    books = {"AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "tf5")
+    real_place, failed = ex.place, []
+
+    def flaky(book_, side, price, qty, taker=False, layer="front"):
+        if side == "sell" and not failed:
+            failed.append(1)
+            raise ApiError("POST", "/orders", 500, {"message": "temporary"})
+        return real_place(book_, side, price, qty, taker, layer)
+
+    ex.place = flaky
+    assert bot.taker.round_trip("AMZNC")
+    assert failed and ex.total_holding("AMZNC") == 0           # second attempt sold it
+    cfg.taker.sell_retries = 0
+    failed.clear()
+    bot.taker.last_trade.clear()
+    assert bot.taker.round_trip("AMZNC")
+    assert ex.total_holding("AMZNC") > 0                       # no retries -> leftover remains

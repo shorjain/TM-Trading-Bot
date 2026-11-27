@@ -67,8 +67,8 @@ class TakerEngine:
             paused = self.bot.vol.paused_until.get(sym, 0) > now if sym in quoted else self.bot.vol.update(sym, b.mid)
             if paused:
                 continue
-            if sym not in quoted and self.bot.ex.total_holding(sym) > 0:
-                continue  # leftover from a previous trip: let the sell-only quote flatten it first
+            if sym not in quoted and self.bot.leftover(sym, b.bid) > 0:
+                continue  # leftover from a previous trip: flatten it first (sub-$1 dust doesn't count)
             cooldown = self.cfg.book_cooldown_secs if sym in quoted else self.cfg.extra_book_cooldown_secs
             if now - self.last_trade.get(sym, 0) < cooldown:
                 continue
@@ -136,8 +136,69 @@ class TakerEngine:
             return False
         return True
 
+    def _sell(self, sym: str, qty: Decimal, budget_check=None) -> tuple[Decimal, Decimal]:
+        """Taker-sell `qty` at the best bid, retrying the unfilled rest up to `sell_retries` more
+        times against a fresh book. Stops early if the rest is below the $1 minimum (dust), the
+        bid is gone, or `budget_check(bid, qty)` says no. Returns (sold_qty, avg_price)."""
+        bot = self.bot
+        sold, value = D(0), D(0)
+        for attempt in range(1 + max(self.cfg.sell_retries, 0)):
+            fb = bot.feed.fresh(sym)
+            if not fb or not fb.bid:
+                break
+            rest = round_qty(qty - sold, fb.bid)
+            if not meets_min_notional(rest, fb.bid):
+                break
+            if budget_check is not None and not budget_check(fb.bid, rest):
+                bot.log(f"  - taker {sym}: selling {rest} @ {fb.bid} would exceed the taker budget; held")
+                break
+            if not self._guard_ok(sym, "sell", fb.bid):
+                break
+            if attempt:
+                bot.log(f"  . taker {sym}: sell retry {attempt}: {rest} @ {fb.bid}")
+            try:
+                q, px = self._leg(sym, "sell", rest, fb.bid)
+            except ApiError as e:
+                bot.log(f"  ! taker {sym} sell failed: {e}")
+                continue
+            sold += q
+            value += q * px
+        return sold, (value / sold if sold else D(0))
+
+    def flatten(self, books: dict) -> bool:
+        """Taker-first mode: sell leftover shares on taker-only books at the bid (sub-$1 dust is
+        ignored). Runs before new round trips and even when the taker budget is used up, since it
+        reduces risk. Skips books wider than risk.max_book_spread_bps. True if it acted."""
+        bot = self.bot
+        if not bot.cfg.taker_first():
+            return False
+        for sym in bot.cfg.taker_only_books():
+            b = books.get(sym)
+            if b is None or not b.bid or not b.ask or b.spread_bps is None:
+                continue
+            if b.spread_bps > bot.cfg.risk.max_book_spread_bps:
+                continue
+            qty = bot.leftover(sym, b.bid)
+            if qty <= 0 or not self.clear_book(sym):
+                continue
+            pos = bot.ledger.positions.get(sym)
+            avg = pos.avg if pos is not None and pos.qty else None  # read before the sell changes it
+            bot.log(f"  > FLATTEN {sym}: sell leftover {qty} @ ~{b.bid} (spread {b.spread_bps:.1f} bps)")
+            sold, px = self._sell(sym, qty)
+            cost = max((avg - px) * sold, D(0)) if (avg and sold) else D(0)
+            self._charge(cost)
+            with self.path.open("a") as fh:
+                fh.write(json.dumps({"ts": time.time(), "book": sym, "flatten": True, "sold": str(sold),
+                                     "sell_px": str(px), "cost": str(cost)}) + "\n")
+            bot.log(f"  < FLATTEN {sym}: sold {sold} of {qty} @ {px:.4f}; cost ${cost:.4f}")
+            self.last_trade[sym] = time.time()
+            return True
+        return False
+
     # ------------------------------------------------------------------ round trip
     def maybe_trade(self, books: dict) -> bool:
+        if self.flatten(books):
+            return True
         if self.budget_left() <= 0:
             return False
         for sym in self.candidates(books):
@@ -187,16 +248,10 @@ class TakerEngine:
             return True
 
         # --- leg 2: sell the same quantity at the bid, right away ---
-        fb2 = bot.feed.fresh(sym) or fb
-        sold, sell_px = D(0), D(0)
-        loss = (buy_px - fb2.bid) * q1 if fb2.bid else None
-        if fb2.bid and loss is not None and loss <= self.budget_left() and self._guard_ok(sym, "sell", fb2.bid):
-            try:
-                sold, sell_px = self._leg(sym, "sell", round_qty(q1, fb2.bid), fb2.bid)
-            except ApiError as e:
-                bot.log(f"  ! taker {sym} sell failed: {e}")
+        sold, sell_px = self._sell(sym, q1, budget_check=lambda px, q: (buy_px - px) * q <= self.budget_left())
         if sold < q1:
-            bot.log(f"  - taker {sym}: {q1 - sold} left after the round trip; maker quotes will sell it near fair")
+            later = "the next loop will flatten it" if bot.cfg.taker_first() else "maker quotes will sell it near fair"
+            bot.log(f"  - taker {sym}: {q1 - sold} left after the round trip; {later}")
         cost = (buy_px - sell_px) * sold if sold else D(0)
         self._charge(max(cost, D(0)))
         mult = 2 if sym == bot.cfg.book_of_the_day else 1
