@@ -21,7 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .client import ApiError
-from .increments import meets_min_notional, qty_for_notional, round_qty
+from .increments import meets_min_notional, qty_for_notional, round_price, round_qty
 
 D = Decimal
 BPS = D(10_000)
@@ -44,6 +44,26 @@ class TakerEngine:
         self.path = Path(bot.log_dir) / "taker.jsonl"
 
     # ------------------------------------------------------------------ helpers
+    def buy_limit(self, ask: Decimal) -> Decimal:
+        """Taker buy limit: the best ask, or up to `sweep_bps` above it to also take deeper asks."""
+        if self.cfg.sweep_bps <= 0:
+            return ask
+        return max(ask, round_price(ask * (1 + self.cfg.sweep_bps / BPS), "buy"))
+
+    def sell_limit(self, bid: Decimal) -> Decimal:
+        """Taker sell limit: the best bid, or down to `sweep_bps` below it to also hit deeper bids."""
+        if self.cfg.sweep_bps <= 0:
+            return bid
+        return min(bid, round_price(bid * (1 - self.cfg.sweep_bps / BPS), "sell"))
+
+    def _size(self, fb, usd: Decimal) -> Decimal:
+        """Round-trip size. Without a sweep it's capped by what shows at the best bid/ask; with a
+        sweep only by cash (deeper levels fill the rest; any unsold part is retried/flattened)."""
+        qty = qty_for_notional(usd, self.buy_limit(fb.ask))
+        if self.cfg.sweep_bps <= 0:
+            qty = min(qty, round_qty(fb.ask_qty, fb.ask), round_qty(fb.bid_qty, fb.bid))
+        return qty
+
     def budget_left(self) -> Decimal:
         spent = self.bot.risk.taker_cost_today() if self.bot.risk else getattr(self, "_spent", D(0))
         return self.cfg.daily_cost_budget_usd - spent
@@ -146,18 +166,19 @@ class TakerEngine:
             fb = bot.feed.fresh(sym)
             if not fb or not fb.bid:
                 break
-            rest = round_qty(qty - sold, fb.bid)
-            if not meets_min_notional(rest, fb.bid):
+            limit = self.sell_limit(fb.bid)
+            rest = round_qty(qty - sold, limit)
+            if not meets_min_notional(rest, limit):
                 break
-            if budget_check is not None and not budget_check(fb.bid, rest):
-                bot.log(f"  - taker {sym}: selling {rest} @ {fb.bid} would exceed the taker budget; held")
+            if budget_check is not None and not budget_check(limit, rest):
+                bot.log(f"  - taker {sym}: selling {rest} @ {limit} would exceed the taker budget; held")
                 break
-            if not self._guard_ok(sym, "sell", fb.bid):
+            if not self._guard_ok(sym, "sell", limit):
                 break
             if attempt:
-                bot.log(f"  . taker {sym}: sell retry {attempt}: {rest} @ {fb.bid}")
+                bot.log(f"  . taker {sym}: sell retry {attempt}: {rest} @ {limit}")
             try:
-                q, px = self._leg(sym, "sell", rest, fb.bid)
+                q, px = self._leg(sym, "sell", rest, limit)
             except ApiError as e:
                 bot.log(f"  ! taker {sym} sell failed: {e}")
                 continue
@@ -218,10 +239,10 @@ class TakerEngine:
         own_bid_hold = sum((o.hold_usd for o in bot.own_orders_on(sym)), D(0))  # freed when we cancel
         cash = bot.ex.usd_total() - bot.ex.bid_holds() + own_bid_hold - buffer
         usd = min(cfg.max_trade_usd, cash)
-        qty = min(qty_for_notional(usd, fb.ask), round_qty(fb.ask_qty, fb.ask), round_qty(fb.bid_qty, fb.bid))
+        qty = self._size(fb, usd)
         if qty * fb.ask < max(cfg.min_trade_usd, D(1)) or not meets_min_notional(qty, fb.bid):
             return False
-        est_cost = (fb.ask - fb.bid) * qty
+        est_cost = (self.buy_limit(fb.ask) - self.sell_limit(fb.bid)) * qty  # worst case with a sweep
         if est_cost > self.budget_left():
             return False
 
@@ -232,14 +253,16 @@ class TakerEngine:
         if not fb or not fb.bid or not fb.ask or fb.spread_bps is None or fb.spread_bps > cfg.max_spread_bps:
             bot.log(f"  - taker {sym}: spread moved after clearing our quotes; skipped")
             return False
-        qty = min(qty, round_qty(fb.ask_qty, fb.ask), round_qty(fb.bid_qty, fb.bid))
-        if not meets_min_notional(qty, fb.bid) or not self._guard_ok(sym, "buy", fb.ask):
+        qty = min(qty, self._size(fb, usd))
+        buy_lim = self.buy_limit(fb.ask)
+        if not meets_min_notional(qty, fb.bid) or not self._guard_ok(sym, "buy", buy_lim):
             return False
 
-        # --- leg 1: buy at the ask ---
-        bot.log(f"  > TAKER {sym}: buy {qty} @ {fb.ask} then sell @ ~{fb.bid} (spread {fb.spread_bps:.1f} bps)")
+        # --- leg 1: buy at the ask (up to buy_lim with a sweep) ---
+        sweep = f", limit {buy_lim}" if buy_lim != fb.ask else ""
+        bot.log(f"  > TAKER {sym}: buy {qty} @ {fb.ask}{sweep} then sell @ ~{fb.bid} (spread {fb.spread_bps:.1f} bps)")
         try:
-            q1, buy_px = self._leg(sym, "buy", qty, fb.ask)
+            q1, buy_px = self._leg(sym, "buy", qty, buy_lim)
         except ApiError as e:
             bot.log(f"  ! taker {sym} buy failed: {e}")
             return False

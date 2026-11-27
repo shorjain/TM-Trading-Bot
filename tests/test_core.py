@@ -590,3 +590,41 @@ def test_sell_leg_retries_after_a_failure(cfg):
     bot.taker.last_trade.clear()
     assert bot.taker.round_trip("AMZNC")
     assert ex.total_holding("AMZNC") > 0                       # no retries -> leftover remains
+
+
+# ================= sweep: take deeper levels than the best price =================
+def test_sweep_off_caps_trip_at_best_level_size(cfg):
+    thin = Book("AMZNC", D("200.00"), D("0.0125"), D("200.10"), D("0.0125"), 1, 1, None, D(0), 0,
+                D("200.05"), int(time.time() * 1e9), fetched_at=time.time(), reference_changed_at=time.time())
+    books = {"AMZNC": thin}
+    cfg.taker.sweep_bps = D(0)
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "sw1")
+    assert bot.taker._size(thin, D(40)) == D("0.012")          # ~$2.50: what shows at the best price
+
+
+def test_sweep_sizes_by_cash_and_sends_limits_past_the_best_price(cfg):
+    thin = Book("AMZNC", D("200.00"), D("0.0125"), D("200.10"), D("0.0125"), 1, 1, None, D(0), 0,
+                D("200.05"), int(time.time() * 1e9), fetched_at=time.time(), reference_changed_at=time.time())
+    books = {"AMZNC": thin}
+    cfg.taker.sweep_bps = D(10)
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "sw2")
+    assert bot.taker._size(thin, D(40)) == qty_for_notional(D(40), bot.taker.buy_limit(D("200.10")))
+    assert bot.taker.buy_limit(D("200.10")) == D("200.300")     # ask + 10 bps, on the tick
+    assert bot.taker.sell_limit(D("200.00")) == D("199.800")    # bid - 10 bps, on the tick
+    sent = []
+    real_place = ex.place
+    ex.place = lambda b, side, price, qty, taker=False, layer="front": sent.append((side, price, qty)) or \
+        real_place(b, side, price, qty, taker, layer)
+    assert bot.taker.round_trip("AMZNC")
+    buys = [s for s in sent if s[0] == "buy"]
+    assert buys[0][1] == D("200.300") and buys[0][2] * D("200.10") > D(30)   # one big order, not $2.50
+    assert bot.leftover("AMZNC") == 0                          # sold back; at most sub-$1 dust remains
+
+
+def test_sweep_cost_is_checked_against_budget_worst_case(cfg):
+    books = {"AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
+    cfg.taker.sweep_bps = D(10)
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "sw3")
+    bot.taker._spent = cfg.taker.daily_cost_budget_usd - D("0.05")  # 5 cents left < worst case ~$0.06
+    assert not bot.taker.round_trip("AMZNC") and not bot.ledger.fills

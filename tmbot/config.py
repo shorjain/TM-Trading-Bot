@@ -77,6 +77,7 @@ class TakerCfg:
     extra_books: list = field(default_factory=list)
     extra_book_cooldown_secs: float = 5.0
     sell_retries: int = 2
+    sweep_bps: Decimal = D(0)
     fill_wait_secs: float = 2.5
     cancel_confirm_secs: float = 6.0
 
