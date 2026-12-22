@@ -195,7 +195,8 @@ class Bot:
             return True
         realized, unrealized = self.ledger.realized(), self.ledger.unrealized(self.marks)
         reason = self.risk.check(realized, unrealized, self.cfg.risk.daily_max_loss_usd,
-                                 self.cfg.risk.round_max_loss_usd)
+                                 self.cfg.risk.round_max_loss_usd,
+                                 price_max=self.cfg.risk.daily_max_price_loss_usd)
         if reason:
             self.log(f"!! {reason}. Cancelling everything and stopping.")
             self.stop(reason)

@@ -79,6 +79,9 @@ git pull
 .venv\Scripts\python -m tmbot cancel-all                    # EMERGENCY: cancel every order on the account
 ```
 
+**December (Round 2), Windows:** `.venv\Scripts\python run_bot.py` runs it live until Dec 31 23:55 ET, with
+auto-restart and a freeze watchdog. `.venv\Scripts\python -m tmbot rank YOUR_USERNAME` shows the standings.
+
 Paper mode (no key, no money): drop `--live`, e.g. `.venv\Scripts\python -m tmbot run --until 15:55`.
 
 On macOS, use `.venv/bin/python` instead, and `caffeinate -i` in front to keep the Mac awake.

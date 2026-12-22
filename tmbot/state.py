@@ -170,7 +170,7 @@ class RiskState:
                (unrealized - D(self.data.get("day_unrealized0", "0")))
 
     def check(self, realized: Decimal, unrealized: Decimal, daily_max: Decimal, round_max: Decimal,
-              now: datetime | None = None) -> str | None:
+              now: datetime | None = None, price_max: Decimal = D(0)) -> str | None:
         """Returns a reason string (and persists a halt) if a limit is breached."""
         now = now or datetime.now(ET)
         self.roll_day(realized, unrealized, now)
@@ -182,6 +182,11 @@ class RiskState:
             return reason
         if day <= -daily_max:
             reason = f"daily max loss hit: today's PnL {day:.2f} <= -{daily_max}"
+            self.halt(reason, _et_midnight_after(now))
+            return reason
+        price = day + self.taker_cost_today()  # leaves out the planned cost of taker trips
+        if price_max > 0 and price <= -price_max:
+            reason = f"price loss limit hit: {price:.2f} today besides taker trip costs <= -{price_max}"
             self.halt(reason, _et_midnight_after(now))
             return reason
         return None

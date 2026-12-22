@@ -58,6 +58,7 @@ class MarketCfg:
 class RiskCfg:
     daily_max_loss_usd: Decimal = D(20)
     round_max_loss_usd: Decimal = D(150)
+    daily_max_price_loss_usd: Decimal = D(0)  # 0 = off
     max_book_spread_bps: Decimal = D(250)
     max_fair_mid_gap_bps: Decimal = D(150)
     stale_data_secs: float = 120.0

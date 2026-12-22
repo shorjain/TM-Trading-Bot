@@ -744,3 +744,33 @@ def test_higher_real_fee_is_charged(cfg):
     ex.poll_fills = pricey
     assert bot.taker.round_trip("SPY")
     assert bot.taker.trip_cost_sum > D("1.9") * bot.taker.trip_fee_sum
+
+
+def test_price_loss_limit_ignores_planned_taker_costs(tmp_path):
+    r = RiskState(tmp_path / "risk.json")
+    big = (D(65), D(90))
+    assert r.check(D(0), D(0), *big, price_max=D(10)) is None
+    r.add_taker_cost(D(40))
+    assert r.check(D(-45), D(0), *big, price_max=D(10)) is None        # $40 planned fees + $5 price loss
+    assert "price loss limit" in r.check(D(-45), D(-6), *big, price_max=D(10))
+    assert r.halted()
+
+
+def test_runner_restarts_after_crash_and_freeze_then_cancels(tmp_path, monkeypatch):
+    import sys
+    from datetime import timedelta
+    import run_bot
+    monkeypatch.chdir(tmp_path)
+    runs = []
+
+    def fake(minutes):
+        runs.append(minutes)
+        code = {1: "raise SystemExit(1)", 2: "import time; time.sleep(60)"}.get(len(runs), "pass")
+        return [sys.executable, "-c", code]
+
+    cancel = [sys.executable, "-c", "open('cancelled','a').write('x')"]
+    run_bot.supervise(datetime.now(ET) + timedelta(seconds=5), fake, cancel, restart_delay=0.3,
+                      freeze_secs=1, check_secs=0.2)
+    log = (tmp_path / "logs/runner.log").read_text()
+    assert len(runs) >= 3 and "exited (code 1)" in log and "WATCHDOG" in log
+    assert len((tmp_path / "cancelled").read_text()) == 2              # after the freeze, and at the end
