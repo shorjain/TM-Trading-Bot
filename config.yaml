@@ -95,10 +95,10 @@ market:
   dead_book_secs: 1800
 
 risk:
-  daily_max_loss_usd: 65.0   # realized + unrealized since 00:00 ET; persisted across restarts
+  daily_max_loss_usd: 90.0   # realized + unrealized since 00:00 ET; persisted across restarts
   # Losses from price moves (everything except today's taker trip costs): stop until midnight ET.
   daily_max_price_loss_usd: 10.0
-  round_max_loss_usd: 90.0   # since pace.round_start; persisted across restarts
+  round_max_loss_usd: 95.0   # since pace.round_start; persisted across restarts
   max_book_spread_bps: 250   # ignore books wider than this
   max_fair_mid_gap_bps: 150  # sit out if fair value and mid disagree this much
   stale_data_secs: 120       # our own snapshot older than this = don't quote
@@ -119,9 +119,9 @@ taker:
   daily_cost_budget_usd: 0    # hard cap on taker round-trip cost (spread + fees) per ET day
   # Bigger budget on days when points are multiplied (each point costs less).
   # The running bot re-reads this every minute, so a day can be added without restarting.
-  budget_by_day: {"2026-12-22": 60}
+  budget_by_day: {"2026-12-22": 85}
   # Stop taker trips when equity falls to this, so there's always cash left for maker quotes.
-  min_equity_usd: 4.5
+  min_equity_usd: 10
   # Reality check: once today's trips have cost gate_after_usd, stop them for the day if the real
   # cost is more than max_cost_vs_fees x the expected fees (spread, slippage or higher fees).
   gate_after_usd: 3
@@ -129,11 +129,11 @@ taker:
   # Only take when the estimated cost per 1,000 points is at most this. On a 10x book a one-tick
   # spread costs ~$0.10; on a normal book it's over $1.00, so those are skipped.
   max_cost_per_1k_pts: 0.13
-  cash_reserve_pct: 0.5       # share of cash kept free of maker bids while taker budget is left
-  max_trade_usd: 40.0         # per round trip notional cap
+  cash_reserve_pct: 0.8       # share of cash kept free of maker bids while taker budget is left
+  max_trade_usd: 80.0         # per round trip notional cap
   min_trade_usd: 2.0          # don't bother below this
   prefer_book_of_the_day: true  # 2x points halves the cost per point
-  book_cooldown_secs: 20      # min seconds between round trips on a book we QUOTE (lets maker quotes rest)
+  book_cooldown_secs: 8       # min seconds between round trips on a book we QUOTE (lets maker quotes rest)
   # Also take round trips on these competition books even though we don't quote them. No
   # orders of ours to clear first, so trips are quick and don't cost queue position. Leftover
   # shares: in taker-first mode (books: []) they're flattened with taker sells at the bid;
