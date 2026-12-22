@@ -196,11 +196,12 @@ class RiskState:
 
     # -- running time (for pts/hour) --
     def add_run_seconds(self, secs: float) -> None:
-        self.data["run_seconds"] = float(self.data.get("run_seconds", 0.0)) + secs
+        key = f"run_seconds_{datetime.now(ET):%Y-%m}"  # rounds are calendar months
+        self.data[key] = float(self.data.get(key, 0.0)) + secs
         self.save()
 
     def run_hours(self) -> float:
-        return float(self.data.get("run_seconds", 0.0)) / 3600
+        return float(self.data.get(f"run_seconds_{datetime.now(ET):%Y-%m}", 0.0)) / 3600
 
     # -- allocations already known (wallet-movement detection) --
     def known_allocations(self) -> set[str]:

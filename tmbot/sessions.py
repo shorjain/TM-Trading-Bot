@@ -67,6 +67,10 @@ def tradeable_hours_between(start: datetime, end: datetime, p: PaceCfg, step_min
     return n * step_min / 60
 
 
+def round_start_ts(p: PaceCfg) -> float:
+    return datetime.fromisoformat(p.round_start).timestamp() if p.round_start else 0.0
+
+
 def parse_until(hhmm: str, now: datetime | None = None) -> datetime:
     """Next occurrence of HH:MM in ET (today if still ahead, else tomorrow)."""
     now = (now or now_et()).astimezone(ET)

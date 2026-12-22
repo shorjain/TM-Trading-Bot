@@ -16,7 +16,7 @@ import os
 import sys
 import time
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -29,7 +29,7 @@ from .config import load_config
 from .executor import LiveExecutor, PaperExecutor
 from .ledger import Ledger, today_start_utc
 from .market import MarketFeed
-from .sessions import ET, now_et, parse_until, session, tradeable_hours_between
+from .sessions import ET, now_et, parse_until, round_start_ts, session, tradeable_hours_between
 from .state import InstanceLock, InstanceLockError, RiskState
 from .strategy import Params, decide
 
@@ -70,7 +70,7 @@ def _asset_ids(gw: GatewayClient, books: list[str]) -> dict[str, str]:
 def cmd_market(args, cfg) -> None:
     if args.book_of_day:
         cfg.book_of_the_day = args.book_of_day.upper()
-    books_list = cfg.all_books()
+    books_list = cfg.feed_books()
     feed = MarketFeed(ExchangeData(_env(), log_dir="logs/market"), books_list, cfg.quote_asset)
     books = feed.snapshot()
     equity = D(args.usd)
@@ -84,6 +84,7 @@ def cmd_market(args, cfg) -> None:
             continue
         pct = cfg.sizing.botd_quote_pct if sym == cfg.book_of_the_day else cfg.sizing.quote_pct
         q_usd = equity * pct * (cfg.sizing.extended_size_mult if sess != "regular" else 1)
+        q_usd = max(q_usd, cfg.sizing.min_quote_usd)
         p = Params(usd_budget=equity * (1 - cfg.sizing.usdc_buffer_pct), quote_usd=q_usd,
                    book_cap_usd=equity * cfg.sizing.book_cap_pct,
                    stock_room_usd=equity * cfg.sizing.total_stock_cap_pct, extended=sess != "regular")
@@ -102,11 +103,9 @@ def cmd_run(args, cfg) -> None:
         cfg.books = [b.strip().upper() for b in args.books.split(",")]
     if args.book_of_day:
         cfg.book_of_the_day = args.book_of_day.upper()
-    if not cfg.book_of_the_day:
-        print("\n" + "!" * 78)
-        print("!! NO BOOK OF THE DAY SET. Its volume counts 2x. Check Discord, then either pass")
-        print("!!   --book-of-day XXXX   or set `book_of_the_day:` in config.yaml (picked up live).")
-        print("!" * 78 + "\n")
+    today = now_et().date().isoformat()
+    print(f"points today: x{cfg.points.day_mult.get(today, 1)} on every book, and "
+          f"x{cfg.points.low_liquidity_mult} on {', '.join(cfg.points.low_liquidity_books) or 'none'}")
     until = None
     if args.until:
         until = parse_until(args.until)
@@ -166,7 +165,7 @@ def cmd_run(args, cfg) -> None:
         log_dir = "logs/paper"
         ex = PaperExecutor(usdc=D(args.paper_usdc))
     ledger = Ledger(Path(log_dir) / "fills.jsonl")
-    ledger.load()
+    ledger.load(round_start_ts(cfg.pace))
     feed = MarketFeed(ExchangeData(env, log_dir=log_dir), cfg.feed_books(), cfg.quote_asset)
     mode = f"LIVE {env}" if args.live else "PAPER"
     end = f"until {until:%a %H:%M} ET" if until else ("continuous" if args.continuous else f"{args.minutes} min")
@@ -279,11 +278,12 @@ def cmd_cancel_all(args, cfg) -> None:
 def cmd_report(args, cfg) -> None:
     base = Path("logs") / (f"live-{_env()}" if args.live else "paper")
     led = Ledger(base / "fills.jsonl")
-    led.load()
-    books_list = sorted({f.book for f in led.fills} | set(cfg.all_books()))
+    since0 = round_start_ts(cfg.pace)
+    led.load(since0)
+    books_list = sorted({f.book for f in led.fills} | set(cfg.feed_books()))
     feed = MarketFeed(ExchangeData(_env(), log_dir="logs/market"), books_list, cfg.quote_asset)
     marks = {s_: (b.mid or b.reference) for s_, b in feed.snapshot().items() if (b.mid or b.reference)}
-    for label, since in (("today (UTC)", today_start_utc()), ("all time", 0.0)):
+    for label, since in (("today (UTC)", today_start_utc()), ("this round", 0.0)):
         sm = led.summary(marks, since)
         print(f"== {label}")
         for k, v in sm.items():
@@ -294,7 +294,7 @@ def cmd_report(args, cfg) -> None:
     run_h = RiskState("state/risk.json").run_hours() if args.live else 0.0
     allp = led.summary(marks, 0.0)
     pts = allp["points"]
-    print("== per book and layer (all time)")
+    print("== per book and layer (this round)")
     mk = markout_summary(base / "markouts.jsonl", by_layer=True)
     print(f"  {'book':7} {'layer':6} {'fills':>5} {'maker $':>9} {'taker $':>8} {'pts':>8} {'$/run-h':>8} "
           f"{'mk10s bps':>12} {'mk60s bps':>12}")
@@ -318,14 +318,15 @@ def cmd_report(args, cfg) -> None:
     if tpath.exists():
         import json as _json
         rows = [_json.loads(x) for x in tpath.read_text().splitlines() if x.strip()]
-        print("== taker round trips (all time)")
+        rows = [r for r in rows if r["ts"] >= since0]
+        print("== taker round trips (this round, cost includes fees)")
         print(f"  {'book':7} {'trips':>5} {'taker pts':>10} {'cost $':>8} {'$ per 1k pts':>13}")
         tot_p = tot_c = D(0)
         today0 = today_start_utc()
         today_c = D(0)
         for b in sorted({r["book"] for r in rows}):
             rs = [r for r in rows if r["book"] == b]
-            pts_b = sum((D(r["points"]) for r in rs), D(0))
+            pts_b = sum((D(r.get("points", "0")) for r in rs), D(0))
             cost_b = sum((D(r["cost"]) for r in rs), D(0))
             tot_p, tot_c = tot_p + pts_b, tot_c + cost_b
             today_c += sum((D(r["cost"]) for r in rs if r["ts"] >= today0), D(0))
@@ -336,11 +337,11 @@ def cmd_report(args, cfg) -> None:
               f"   (today ${today_c:.2f} of ${cfg.taker.daily_cost_budget_usd} budget)")
 
     goal = D(args.goal) if args.goal else cfg.pace.goal_points
-    round_end = datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc).astimezone(ET)
+    round_end = datetime.fromisoformat(cfg.pace.round_end) if cfg.pace.round_end else now_et()
     hours_left = tradeable_hours_between(now_et(), round_end, cfg.pace)
     need = max(goal - pts, D(0))
     print("== leaderboard pace")
-    print(f"  points (this machine's log)  {pts:.0f} / goal {goal:.0f}   (maker + taker, incl. book-of-day 2x)")
+    print(f"  points (this machine's log)  {pts:.0f} / goal {goal:.0f}   (maker + taker, incl. multipliers)")
     if run_h:
         print(f"  bot run time                 {run_h:.1f} h  ->  {float(pts) / run_h:.0f} pts/h, "
               f"${float(allp['maker_volume'] + allp['taker_volume']) / run_h:.0f} volume/h")

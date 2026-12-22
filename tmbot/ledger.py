@@ -1,7 +1,7 @@
 """Fills, positions, PnL and competition points.
 
 Points follow the Orderbook Arena rules: USD volume, maker x3, taker x1,
-book of the day x2 on top. The exchange does not tell us maker/taker directly
+x10 on low-liquidity books and any day multiplier (`mult`). The exchange does not tell us maker/taker directly
 through the Trading API, so a fill counts as maker if the order was seen resting
 (status `active`) before it filled.
 """
@@ -29,6 +29,7 @@ class Fill:
     order_id: str
     fee: Decimal = D(0)
     daily_book: bool = False
+    mult: Decimal = D(1)  # low-liquidity x day multiplier when it filled
     layer: str = ""  # "front" | "depth" | "taker" ("" in logs from before layers existed)
 
     @property
@@ -37,7 +38,7 @@ class Fill:
 
     @property
     def points(self) -> Decimal:
-        p = self.notional * (3 if self.maker else 1)
+        p = self.notional * (3 if self.maker else 1) * self.mult
         return p * 2 if self.daily_book else p
 
 
@@ -84,13 +85,17 @@ class Ledger:
                 rec = {k: (str(v) if isinstance(v, Decimal) else v) for k, v in asdict(f).items()}
                 fh.write(json.dumps(rec) + "\n")
 
-    def load(self) -> None:
+    def load(self, since: float = 0.0) -> None:
+        """Load the fill log; `since` skips earlier fills (e.g. a previous round)."""
         if not self.path.exists():
             return
         for line in self.path.read_text().splitlines():
             r = json.loads(line)
-            for k in ("qty", "price", "fee"):
-                r[k] = D(r[k])
+            if r["ts"] < since:
+                continue
+            for k in ("qty", "price", "fee", "mult"):
+                if k in r:
+                    r[k] = D(r[k])
             r = {k: v for k, v in r.items() if k in Fill.__dataclass_fields__}
             self.record(Fill(**r), persist=False)
 

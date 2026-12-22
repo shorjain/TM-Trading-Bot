@@ -100,7 +100,12 @@ def decide(book: Book, cfg: Config, p: Params, now: float | None = None) -> Deci
     if not ref_stale and abs(fair - book.mid) / book.mid * BPS > r.max_fair_mid_gap_bps:
         return pull("fair value and mid disagree; sitting out")
 
-    half = s.half_spread_bps_extended if (p.extended or ref_stale) else s.half_spread_bps_regular
+    wide = p.extended or ref_stale
+    if cfg.points.is_low_liq(book.symbol):
+        half = s.low_liq_half_spread_bps_extended if wide else s.low_liq_half_spread_bps_regular
+    else:
+        half = s.half_spread_bps_extended if wide else s.half_spread_bps_regular
+    min_edge = min(s.min_edge_bps, half)
     tick = tick_for(fair)
     pos_usd = p.position_qty * fair
     inv = min(max(pos_usd / p.book_cap_usd, D(0)), D(1)) if p.book_cap_usd > 0 else D(0)
@@ -126,7 +131,7 @@ def decide(book: Book, cfg: Config, p: Params, now: float | None = None) -> Deci
         dec.reasons.append("no bid: inventory/capital limit")
 
     # ---- ask (front), only what we hold ----
-    ask_floor = fair * (1 + max(half - skew, s.min_edge_bps) / BPS)
+    ask_floor = fair * (1 + max(half - skew, min_edge) / BPS)
     if book.ask - tick >= ask_floor:
         ask_px = book.ask - tick
     elif book.ask >= ask_floor:

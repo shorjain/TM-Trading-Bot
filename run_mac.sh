@@ -9,7 +9,7 @@
 
 set -u
 
-STOP_ET="2026-11-30 23:50"   # US-Eastern. NOTE: config.yaml says the round ends 2026-11-30 23:59 UTC (= 18:59 ET).
+STOP_ET="2026-12-31 23:55"   # US-Eastern. Round 2 ends 2026-12-31 23:59 ET.
 RESTART_DELAY=60             # seconds to wait before restarting after the bot exits
 
 cd "$(dirname "$0")" || exit 1

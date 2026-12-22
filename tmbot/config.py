@@ -15,6 +15,8 @@ D = Decimal
 class StrategyCfg:
     half_spread_bps_regular: Decimal = D(6)
     half_spread_bps_extended: Decimal = D(12)
+    low_liq_half_spread_bps_regular: Decimal = D(0)
+    low_liq_half_spread_bps_extended: Decimal = D(4)
     min_edge_bps: Decimal = D(2)
     inventory_skew_bps: Decimal = D(10)
     no_cross_ticks: int = 1
@@ -78,6 +80,10 @@ class TakerCfg:
     extra_book_cooldown_secs: float = 5.0
     sell_retries: int = 2
     sweep_bps: Decimal = D(0)
+    fee_bps: Decimal = D(10)
+    budget_by_day: dict = field(default_factory=dict)
+    max_cost_per_1k_pts: Decimal = D(0)   # 0 = no limit
+    cash_reserve_pct: Decimal = D(0)
     fill_wait_secs: float = 2.5
     cancel_confirm_secs: float = 6.0
 
@@ -94,6 +100,21 @@ class LayersCfg:
 
 
 @dataclass
+class PointsCfg:
+    low_liquidity_mult: Decimal = D(10)
+    low_liquidity_books: list = field(default_factory=list)
+    day_mult: dict = field(default_factory=dict)
+
+    def is_low_liq(self, book: str) -> bool:
+        return book in self.low_liquidity_books
+
+    def mult(self, book: str, day: str) -> Decimal:
+        """Points multiplier for a book on an ET day ("YYYY-MM-DD"), on top of maker x3 / taker x1."""
+        m = self.low_liquidity_mult if self.is_low_liq(book) else D(1)
+        return m * D(str(self.day_mult.get(day, 1)))
+
+
+@dataclass
 class LoopCfg:
     poll_secs: float = 3.0
     action_budget_secs: float = 2.5
@@ -101,6 +122,8 @@ class LoopCfg:
 
 @dataclass
 class PaceCfg:
+    round_start: str = ""
+    round_end: str = ""
     goal_points: Decimal = D(60000)
     regular: str = "09:30-16:00"
     extended: str = "04:00-09:30,16:00-20:00"
@@ -123,6 +146,7 @@ class Config:
     layers: LayersCfg = field(default_factory=LayersCfg)
     loop: LoopCfg = field(default_factory=LoopCfg)
     pace: PaceCfg = field(default_factory=PaceCfg)
+    points: PointsCfg = field(default_factory=PointsCfg)
     path: Path | None = None
 
     def taker_first(self) -> bool:
@@ -184,6 +208,11 @@ def read_book_of_the_day(path: str | Path) -> str | None:
     return str(v).upper() if v else None
 
 
+def read_points(path: str | Path) -> PointsCfg:
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    return _fill(PointsCfg(), raw.get("points"))
+
+
 def load_config(path: str | Path = "config.yaml") -> Config:
     raw = yaml.safe_load(Path(path).read_text()) or {}
     cfg = Config(
@@ -192,6 +221,6 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         quote_asset=raw.get("quote_asset", "USDC"),
         path=Path(path),
     )
-    for name in ("strategy", "layers", "sizing", "flow", "market", "risk", "taker", "loop", "pace"):
+    for name in ("strategy", "layers", "sizing", "flow", "market", "risk", "taker", "loop", "pace", "points"):
         _fill(getattr(cfg, name), raw.get(name))
     return cfg

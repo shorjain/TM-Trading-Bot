@@ -14,7 +14,7 @@ from tmbot.analytics import Markouts, VolGuard, markout_summary
 from tmbot.auth import KeyFile
 from tmbot.bot import Bot
 from tmbot.client import ApiError
-from tmbot.config import Config, load_config
+from tmbot.config import Config, PointsCfg, load_config
 from tmbot.executor import PaperExecutor, classify_maker, shrink_factor
 from tmbot.increments import qty_for_notional, round_price, round_qty, tick_for
 from tmbot.ledger import Fill, Ledger
@@ -49,6 +49,12 @@ def cfg() -> Config:
     c = load_config("config.yaml")
     c.book_of_the_day = None
     c.path = None
+    # generic mechanics: no multipliers, cost cap or small-account overrides unless a test sets them
+    c.points = PointsCfg()
+    c.layers.enabled = True
+    c.taker.max_cost_per_1k_pts = c.taker.cash_reserve_pct = D(0)
+    c.taker.budget_by_day = {}
+    c.taker.daily_cost_budget_usd = D(25)
     return c
 
 
@@ -521,14 +527,6 @@ def taker_first_bot(cfg, books, ex, tag):
     return bot
 
 
-def test_config_yaml_is_taker_first_on_all_12_books():
-    c = load_config("config.yaml")
-    assert c.books == [] and c.taker_first() and c.all_books() == []
-    assert len(c.taker_only_books()) == 12 and {"NVDAC", "METAC", "PLTRC"} <= set(c.taker_only_books())
-    assert c.taker.daily_cost_budget_usd == D(25) and c.risk.daily_max_loss_usd == D(35)
-    assert c.taker.max_spread_bps == D(10)
-
-
 def test_taker_first_quotes_nothing_and_botd_is_taker_only(cfg):
     books = {"NVDAC": book(sym="NVDAC", bid="100.00", ask="100.05", ref="100.02"),
              "AMZNC": book(sym="AMZNC", bid="200.00", ask="200.10", ref="200.05")}
@@ -628,3 +626,77 @@ def test_sweep_cost_is_checked_against_budget_worst_case(cfg):
     bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "sw3")
     bot.taker._spent = cfg.taker.daily_cost_budget_usd - D("0.05")  # 5 cents left < worst case ~$0.06
     assert not bot.taker.round_trip("AMZNC") and not bot.ledger.fills
+
+
+# ================= Round 2: 10x books, day multipliers, taker fees =================
+LOW = ["AAPLC", "MSFTC", "AMZNC", "SNDKC", "ANTC", "AMDC", "HOODC", "SPY", "QQQ", "MSTR", "TSLA", "NVDA"]
+
+
+def test_december_config():
+    c = load_config("config.yaml")
+    assert not c.taker_first() and set(c.all_books()) == set(LOW) == set(c.points.low_liquidity_books)
+    assert c.points.mult("NVDA", "2026-12-22") == 30 and c.points.mult("NVDA", "2026-12-23") == 10
+    assert c.points.mult("NVDAC", "2026-12-23") == 1
+    assert c.taker.fee_bps == 10 and c.taker.sweep_bps == 0
+    assert session(datetime(2026, 12, 25, 11, tzinfo=ET), c.pace) != "regular"
+    assert session(datetime(2026, 12, 24, 14, tzinfo=ET), c.pace) != "regular"
+
+
+def test_points_multiplier_is_saved_and_old_rounds_are_skipped(tmp_path):
+    led = Ledger(path=tmp_path / "f.jsonl")
+    led.record(Fill(100, "NVDA", "buy", D(1), D(10), maker=True, order_id="old"))
+    led.record(Fill(200, "NVDA", "buy", D(1), D(10), maker=True, order_id="new", mult=D(30)))
+    again = Ledger(path=tmp_path / "f.jsonl")
+    again.load(since=150)
+    assert [f.points for f in again.fills] == [D(900)]
+
+
+def test_taker_fee_counts_in_cost_budget_and_pnl(cfg):
+    books = {"SPY": book(sym="SPY", bid="100.00", ask="100.001", ref="100.00")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "fee1")
+    assert bot.taker.round_trip("SPY")
+    vol = sum(f.notional for f in bot.ledger.fills)
+    assert abs((cfg.taker.daily_cost_budget_usd - bot.taker.budget_left()) - vol / 1000) < D("0.002")
+    assert abs(bot.ledger.fees - vol / 1000) < D("0.0001") and bot.ledger.realized() < 0
+
+
+def test_cost_cap_only_allows_cheap_points(cfg):
+    books = {"SPY": book(sym="SPY", bid="100.00", ask="100.001", ref="100.00"),
+             "NVDAC": book(sym="NVDAC", bid="100.00", ask="100.001", ref="100.00")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "cap1")
+    cfg.points.low_liquidity_books = ["SPY"]
+    cfg.taker.max_cost_per_1k_pts = D("0.13")
+    assert bot.taker.candidates(books) == ["SPY"]              # ~$0.10 vs ~$1.00 per 1,000 points
+    assert not bot.taker.round_trip("NVDAC")
+
+
+def test_day_budget_overrides_default(cfg):
+    from tmbot.sessions import now_et
+    bot = taker_first_bot(cfg, {}, PaperExecutor(D(500)), "day1")
+    cfg.taker.budget_by_day = {now_et().date().isoformat(): 4.5}
+    assert bot.taker.budget_left() == D("4.5")
+
+
+def test_low_liquidity_book_joins_the_best_price(cfg):
+    b = book(sym="SPY", bid="100.000", ask="100.001", ref="100.0005")
+    far = decide(b, cfg, params(position_qty=D("0.5")))
+    cfg.points.low_liquidity_books = ["SPY"]
+    near = decide(b, cfg, params(position_qty=D("0.1")))
+    top = lambda d, side: next(q.price for q in d.quotes if q.side == side and q.layer == "front")
+    flat = decide(b, cfg, params())
+    assert top(flat, "buy") == D("100.000") and top(far, "buy") < D("99.95")
+    assert top(near, "sell") == D("100.001")
+
+
+def test_cash_is_reserved_for_taker_trips(cfg):
+    cfg.books = ["SPY"]
+    books = {"SPY": book(sym="SPY")}
+    cfg.sizing.quote_pct = cfg.sizing.book_cap_pct = D(1)
+    cfg.sizing.total_stock_cap_pct = D(1)
+    cfg.taker.cash_reserve_pct = D("0.5")
+    bot = Bot(cfg, fake_feed(books), PaperExecutor(D(20)), Ledger(path="/tmp/tmbot-res.jsonl"), "t",
+              log=lambda *_: None, log_dir="/tmp/tmbot-res-logs")
+    used = lambda: sum(a.quote.notional for a in bot.plan(books) if a.kind == "place")
+    assert used() < D(10)
+    bot.taker._spent = D(25)                                    # budget used: makers get all the cash
+    assert used() > D(9.5)

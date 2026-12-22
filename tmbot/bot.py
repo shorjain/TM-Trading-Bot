@@ -20,7 +20,7 @@ from typing import Callable
 
 from .analytics import FlowTracker, Markouts, VolGuard
 from .client import ApiError
-from .config import Config, read_book_of_the_day
+from .config import Config, read_book_of_the_day, read_points
 from .executor import OPEN, LiveOrder
 from .increments import meets_min_notional, round_qty, tick_for
 from .keepawake import KeepAwake
@@ -68,7 +68,7 @@ class Bot:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.limiter = RateLimiter(cfg.risk.max_actions_per_minute)
         self.flow = FlowTracker(cfg.flow.window_minutes)
-        self.flow.seed(ledger.fills)
+        self.flow.seed([f for f in ledger.fills if f.maker])
         self.vol = VolGuard(cfg.risk.vol_move_bps, cfg.risk.vol_window_secs, cfg.risk.vol_pause_secs)
         self.markouts = Markouts(self.log_dir / "markouts.jsonl")
         self.running = True
@@ -124,8 +124,12 @@ class Bot:
         self._botd_checked = time.time()
         try:
             botd = read_book_of_the_day(self.cfg.path)
+            points = read_points(self.cfg.path)
         except Exception:
             return
+        if points != self.cfg.points:
+            self.log(f"** points settings changed in config.yaml: day multipliers {points.day_mult}")
+            self.cfg.points = points
         if botd and botd != self.cfg.book_of_the_day:
             self.log(f"** book of the day changed in config.yaml: {self.cfg.book_of_the_day} -> {botd}")
             if self.live and botd not in getattr(self.ex, "asset_ids", {}):
@@ -207,6 +211,10 @@ class Bot:
         qty = round_qty(qty, price)
         return qty if meets_min_notional(qty, price) else D(0)
 
+    def points_mult(self, book: str) -> Decimal:
+        m = self.cfg.points.mult(book, now_et().date().isoformat())
+        return m * 2 if book == self.cfg.book_of_the_day else m
+
     def _sell_only_books(self) -> list[str]:
         """Taker-only books where a round trip left shares behind: quote asks until flat.
         Not in taker-first mode, where leftovers are flattened by taker sells instead."""
@@ -234,6 +242,8 @@ class Bot:
         equity, stock_val = self._equity()
         buffer = max(equity * z.usdc_buffer_pct, z.usdc_buffer_min_usd)
         cash_budget = self.ex.usd_total() - buffer          # includes our current bid holds
+        if self.taker is not None and self.taker.budget_left() > 0:
+            cash_budget *= 1 - cfg.taker.cash_reserve_pct   # keep some cash free for taker trips
         stock_room = equity * z.total_stock_cap_pct - stock_val
         actions: list[Action] = []
         for rank, sym in enumerate(self._priority_books()):
@@ -412,8 +422,12 @@ class Bot:
 
     def record_fill(self, f) -> None:
         f.daily_book = f.book == self.cfg.book_of_the_day
+        f.mult = self.cfg.points.mult(f.book, now_et().date().isoformat())
+        if not f.maker and f.fee == 0:  # fee not reported (yet): assume the schedule, so loss limits see it
+            f.fee = f.notional * self.cfg.taker.fee_bps / BPS
         self.ledger.record(f)
-        self.flow.add_fill(f)
+        if f.maker:  # our own taker trips say nothing about maker flow and would reshuffle the quotes
+            self.flow.add_fill(f)
         self.markouts.on_fill(f, self.marks.get(f.book))
         self.log(f"  * FILL {f.book} {f.side} {f.qty} @ {f.price} {'maker' if f.maker else 'TAKER'} [{f.layer}]"
                  f"{' BOTD' if f.daily_book else ''} (+{f.points:.1f} pts)")
