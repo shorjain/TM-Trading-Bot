@@ -441,6 +441,15 @@ class Bot:
                 f"maker ${s['maker_volume']:.2f} taker ${s['taker_volume']:.2f}  pts today {s['points']:.0f}  "
                 f"pnl r {s['realized_pnl']:+.2f} u {s['unrealized_pnl']:+.2f}  open {len(self.ex.orders)}")
 
+    def _heartbeat(self) -> None:
+        """Touch a file every loop so run_mac.sh can tell a frozen bot from a working one."""
+        if not self.live:
+            return
+        try:
+            Path("state/heartbeat").touch()
+        except OSError:
+            pass
+
     def run(self, until: datetime | None = None, max_minutes: float | None = None) -> None:
         signal.signal(signal.SIGINT, lambda *_: self.stop("Ctrl+C"))
         try:
@@ -458,6 +467,7 @@ class Bot:
             try:
                 while self.running:
                     t0 = time.time()
+                    self._heartbeat()
                     try:
                         self.step(i)
                     except ApiError as e:
