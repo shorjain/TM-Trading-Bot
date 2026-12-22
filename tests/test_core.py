@@ -52,8 +52,10 @@ def cfg() -> Config:
     # generic mechanics: no multipliers, cost cap or small-account overrides unless a test sets them
     c.points = PointsCfg()
     c.layers.enabled = True
+    c.sizing.quote_pct = D("0.06")
     c.taker.max_cost_per_1k_pts = c.taker.cash_reserve_pct = D(0)
     c.taker.budget_by_day = {}
+    c.taker.min_equity_usd = c.taker.max_cost_vs_fees = D(0)
     c.taker.daily_cost_budget_usd = D(25)
     return c
 
@@ -700,3 +702,45 @@ def test_cash_is_reserved_for_taker_trips(cfg):
     assert used() < D(10)
     bot.taker._spent = D(25)                                    # budget used: makers get all the cash
     assert used() > D(9.5)
+
+
+def test_taker_stops_at_equity_floor(cfg):
+    books = {"SPY": book(sym="SPY", bid="100.00", ask="100.001", ref="100.00")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(20)), "floor1")
+    cfg.taker.min_equity_usd = D(25)
+    assert not bot.taker.maybe_trade(books) and not bot.ledger.fills
+    cfg.taker.min_equity_usd = D("4.5")
+    assert bot.taker.maybe_trade(books)
+
+
+def test_taker_stops_when_real_cost_is_too_high_and_remembers(cfg, tmp_path):
+    from tmbot.taker import TakerEngine
+    books = {"SPY": book(sym="SPY", bid="100.00", ask="100.001", ref="100.00")}
+    bot = taker_first_bot(cfg, books, PaperExecutor(D(500)), "gate1")
+    cfg.taker.gate_after_usd, cfg.taker.max_cost_vs_fees = D(3), D("1.35")
+    bot.taker._track(time.time(), D("2.9"), D(1))
+    assert bot.taker.stopped() == ""                            # not enough spent to judge
+    bot.taker._track(time.time(), D("0.2"), D("0.1"))
+    assert "no more today" in bot.taker.stopped() and not bot.taker.maybe_trade(books)
+    bot.taker.trip_fee_sum = D(3)
+    assert bot.taker.stopped() == ""                            # 1.03x the fees is fine
+    bot.log_dir = tmp_path
+    (tmp_path / "taker.jsonl").write_text(json.dumps({"ts": time.time(), "cost": "4", "est_fee": "1"}) + "\n")
+    assert "no more today" in TakerEngine(bot).stopped()
+
+
+def test_higher_real_fee_is_charged(cfg):
+    books = {"SPY": book(sym="SPY", bid="100.00", ask="100.001", ref="100.00")}
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "fee2")
+    real = ex.poll_fills
+
+    def pricey(b):
+        fs = real(b)
+        for f in fs:
+            f.fee = f.notional * D("0.002")                     # 20 bps instead of 10
+        return fs
+
+    ex.poll_fills = pricey
+    assert bot.taker.round_trip("SPY")
+    assert bot.taker.trip_cost_sum > D("1.9") * bot.taker.trip_fee_sum

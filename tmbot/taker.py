@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
 from .client import ApiError
-from .sessions import now_et
+from .sessions import ET, now_et
 from .increments import meets_min_notional, qty_for_notional, round_price, round_qty
 
 D = Decimal
@@ -43,6 +44,37 @@ class TakerEngine:
         self.cfg = bot.cfg.taker
         self.last_trade: dict[str, float] = {}
         self.path = Path(bot.log_dir) / "taker.jsonl"
+        self._stop_note = ""
+        self.trip_day, self.trip_cost_sum, self.trip_fee_sum = "", D(0), D(0)
+        self._load_today()
+
+    def _load_today(self) -> None:
+        """Today's (ET) trip costs so far, so the reality check survives a restart."""
+        if not self.path.exists():
+            return
+        for line in self.path.read_text().splitlines():
+            r = json.loads(line) if line.strip() else {}
+            if "est_fee" in r:
+                self._track(r["ts"], D(r["cost"]), D(r["est_fee"]))
+
+    def _track(self, ts: float, cost: Decimal, est_fee: Decimal) -> None:
+        day = datetime.fromtimestamp(ts, ET).date().isoformat()
+        if day != self.trip_day:
+            self.trip_day, self.trip_cost_sum, self.trip_fee_sum = day, D(0), D(0)
+        self.trip_cost_sum += cost
+        self.trip_fee_sum += est_fee
+
+    def stopped(self) -> str:
+        """Why no new round trips should start right now ("" = fine)."""
+        c = self.cfg
+        if c.min_equity_usd > 0 and self.bot._equity()[0] <= c.min_equity_usd:
+            return f"equity is down to the ${c.min_equity_usd} floor"
+        if (c.max_cost_vs_fees > 0 and self.trip_day == now_et().date().isoformat() and self.trip_fee_sum > 0
+                and self.trip_cost_sum >= c.gate_after_usd
+                and self.trip_cost_sum > c.max_cost_vs_fees * self.trip_fee_sum):
+            return (f"today's trips cost {self.trip_cost_sum / self.trip_fee_sum:.2f}x the expected fees "
+                    f"(limit {c.max_cost_vs_fees}x); no more today")
+        return ""
 
     # ------------------------------------------------------------------ helpers
     def buy_limit(self, ask: Decimal) -> Decimal:
@@ -239,6 +271,12 @@ class TakerEngine:
             return True
         if self.budget_left() <= 0:
             return False
+        why = self.stopped()
+        if why != self._stop_note:
+            self._stop_note = why
+            self.bot.log(f"  - taker trips paused: {why}" if why else "  - taker trips resumed")
+        if why:
+            return False
         for sym in self.candidates(books):
             if self.round_trip(sym):
                 return True
@@ -279,6 +317,7 @@ class TakerEngine:
         if not meets_min_notional(qty, fb.bid) or not self._guard_ok(sym, "buy", buy_lim):
             return False
 
+        fees0 = bot.ledger.fees
         # --- leg 1: buy at the ask (up to buy_lim with a sweep) ---
         sweep = f", limit {buy_lim}" if buy_lim != fb.ask else ""
         bot.log(f"  > TAKER {sym}: buy {qty} @ {fb.ask}{sweep} then sell @ ~{fb.bid} (spread {fb.spread_bps:.1f} bps)")
@@ -296,12 +335,15 @@ class TakerEngine:
         if sold < q1:
             later = "the next loop will flatten it" if bot.cfg.taker_first() else "maker quotes will sell it near fair"
             bot.log(f"  - taker {sym}: {q1 - sold} left after the round trip; {later}")
-        cost = self.trip_cost(buy_px, sell_px, sold) + (q1 - sold) * buy_px * cfg.fee_bps / BPS
+        est_fee = (q1 * buy_px + sold * sell_px) * cfg.fee_bps / BPS
+        cost = (buy_px - sell_px) * sold + max(est_fee, bot.ledger.fees - fees0)  # the real fee if higher
+        self._track(time.time(), cost, est_fee)
         self._charge(max(cost, D(0)))
         mult = bot.points_mult(sym)
         pts = (q1 * buy_px + sold * sell_px) * mult
         rec = {"ts": time.time(), "book": sym, "qty": str(q1), "buy_px": str(buy_px), "sold": str(sold),
-               "sell_px": str(sell_px), "cost": str(cost), "points": str(pts), "mult": str(mult)}
+               "sell_px": str(sell_px), "cost": str(cost), "points": str(pts), "mult": str(mult),
+               "est_fee": str(est_fee)}
         with self.path.open("a") as fh:
             fh.write(json.dumps(rec) + "\n")
         bot.log(f"  < TAKER {sym}: +{pts:.0f} pts for ${cost:.4f}"

@@ -20,7 +20,7 @@ from typing import Callable
 
 from .analytics import FlowTracker, Markouts, VolGuard
 from .client import ApiError
-from .config import Config, read_book_of_the_day, read_points
+from .config import Config, read_book_of_the_day, read_budget_by_day, read_points
 from .executor import OPEN, LiveOrder
 from .increments import meets_min_notional, round_qty, tick_for
 from .keepawake import KeepAwake
@@ -125,8 +125,12 @@ class Bot:
         try:
             botd = read_book_of_the_day(self.cfg.path)
             points = read_points(self.cfg.path)
+            budgets = read_budget_by_day(self.cfg.path)
         except Exception:
             return
+        if budgets != self.cfg.taker.budget_by_day:
+            self.log(f"** taker budgets changed in config.yaml: {budgets}")
+            self.cfg.taker.budget_by_day = budgets
         if points != self.cfg.points:
             self.log(f"** points settings changed in config.yaml: day multipliers {points.day_mult}")
             self.cfg.points = points

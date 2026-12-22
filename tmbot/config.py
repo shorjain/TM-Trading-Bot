@@ -82,6 +82,9 @@ class TakerCfg:
     sweep_bps: Decimal = D(0)
     fee_bps: Decimal = D(10)
     budget_by_day: dict = field(default_factory=dict)
+    min_equity_usd: Decimal = D(0)
+    gate_after_usd: Decimal = D(0)
+    max_cost_vs_fees: Decimal = D(0)      # 0 = no check
     max_cost_per_1k_pts: Decimal = D(0)   # 0 = no limit
     cash_reserve_pct: Decimal = D(0)
     fill_wait_secs: float = 2.5
@@ -211,6 +214,11 @@ def read_book_of_the_day(path: str | Path) -> str | None:
 def read_points(path: str | Path) -> PointsCfg:
     raw = yaml.safe_load(Path(path).read_text()) or {}
     return _fill(PointsCfg(), raw.get("points"))
+
+
+def read_budget_by_day(path: str | Path) -> dict:
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    return dict((raw.get("taker") or {}).get("budget_by_day") or {})
 
 
 def load_config(path: str | Path = "config.yaml") -> Config:

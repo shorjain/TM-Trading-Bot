@@ -63,11 +63,11 @@ layers:
   single_layer_books: []     # books that quote only one (front) order per side
 
 sizing:
-  quote_pct: 0.06            # each quote = 6% of equity
+  quote_pct: 0.15            # each quote = 15% of equity
   botd_quote_pct: 0.12       # book of the day quote = 12% of equity
   extended_size_mult: 0.5    # quote size multiplier outside regular hours
-  book_cap_pct: 0.50         # max stock held in one book, % of equity
-  total_stock_cap_pct: 0.80  # max stock held across all books, % of equity
+  book_cap_pct: 0.40         # max stock held in one book, % of equity
+  total_stock_cap_pct: 0.50  # max stock held across all books, % of equity
   usdc_buffer_pct: 0.08      # USDC never committed to orders (avoids 422 + wallet auto-funding)
   usdc_buffer_min_usd: 1.0   # ...but at least this much
   # Floors so a small account still quotes (sizes below the exchange's $1 minimum get skipped).
@@ -95,8 +95,8 @@ market:
   dead_book_secs: 1800
 
 risk:
-  daily_max_loss_usd: 6.0    # realized + unrealized since 00:00 ET; persisted across restarts
-  round_max_loss_usd: 9.0    # since pace.round_start; persisted across restarts
+  daily_max_loss_usd: 65.0   # realized + unrealized since 00:00 ET; persisted across restarts
+  round_max_loss_usd: 90.0   # since pace.round_start; persisted across restarts
   max_book_spread_bps: 250   # ignore books wider than this
   max_fair_mid_gap_bps: 150  # sit out if fair value and mid disagree this much
   stale_data_secs: 120       # our own snapshot older than this = don't quote
@@ -114,9 +114,16 @@ taker:
   enabled: true
   max_spread_bps: 10          # only cross when the spread is at most this
   fee_bps: 10                 # exchange taker fee per side; counted in every cost below
-  daily_cost_budget_usd: 0.50 # hard cap on taker round-trip cost (spread + fees) per ET day
+  daily_cost_budget_usd: 0    # hard cap on taker round-trip cost (spread + fees) per ET day
   # Bigger budget on days when points are multiplied (each point costs less).
-  budget_by_day: {"2026-12-22": 4.50}
+  # The running bot re-reads this every minute, so a day can be added without restarting.
+  budget_by_day: {"2026-12-22": 60}
+  # Stop taker trips when equity falls to this, so there's always cash left for maker quotes.
+  min_equity_usd: 4.5
+  # Reality check: once today's trips have cost gate_after_usd, stop them for the day if the real
+  # cost is more than max_cost_vs_fees x the expected fees (spread, slippage or higher fees).
+  gate_after_usd: 3
+  max_cost_vs_fees: 1.35
   # Only take when the estimated cost per 1,000 points is at most this. On a 10x book a one-tick
   # spread costs ~$0.10; on a normal book it's over $1.00, so those are skipped.
   max_cost_per_1k_pts: 0.13

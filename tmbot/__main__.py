@@ -351,6 +351,25 @@ def cmd_report(args, cfg) -> None:
         print(f"  needed per hour              {per_h:.0f} pts/h  (~${per_h / 3:.0f}/h maker volume)")
 
 
+def cmd_rank(args, cfg) -> None:
+    """Arena standings around you, and what climbing would cost in taker fees on 10x books."""
+    import httpx
+    d = httpx.get("https://api.truemarkets.co/v1/analytics/arena/leaderboard", timeout=20).json()
+    rows = d["entries"]
+    me = next((e for e in rows if e["username"].lower() == args.user.lower()), None)
+    pts = me["points"] if me else 0
+    today = now_et().date().isoformat()
+    per_usd = cfg.points.low_liquidity_mult * D(str(cfg.points.day_mult.get(today, 1))) / (cfg.taker.fee_bps / 10000)
+    prize = lambda n: {1: 2000, 2: 1500, 3: 1000, 4: 800, 5: 700}.get(n, 500 if n <= 10 else 300 if n <= 15 else 0)
+    print(f"round {d['round']}, updated {d['updated_at'][:16]} UTC")
+    print(f"you: {args.user}  " + (f"rank {me['rank']}, {pts:,} points, prize ${prize(me['rank'])}" if me
+                                   else "not in the published list yet"))
+    print(f"{'rank':>4}  {'trader':20} {'points':>10} {'prize':>6}  cost to pass today")
+    for e in rows[:20]:
+        cost = "<- you" if e is me else (f"${D(e['points'] - pts) / per_usd:.2f}" if e["points"] > pts else "")
+        print(f"{e['rank']:4}  {e['username']:20.20} {e['points']:10,} {prize(e['rank']):6}  {cost}")
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     os.environ.setdefault("TM_TELEMETRY", "0")
@@ -387,6 +406,8 @@ def main(argv: list[str] | None = None) -> None:
     al.add_argument("--amount", default="all")
 
     sub.add_parser("status", help="balances and open orders (read-only)")
+    rk = sub.add_parser("rank", help="Arena standings and what it costs to climb")
+    rk.add_argument("user", help="your leaderboard username")
     sub.add_parser("cancel-all", help="cancel every open CeFi order")
     rep = sub.add_parser("report", help="volume, points and PnL from the fill log")
     rep.add_argument("--live", action="store_true")
@@ -395,7 +416,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     cfg = load_config(args.config)
     {"market": cmd_market, "run": cmd_run, "status": cmd_status, "cross": cmd_cross,
-     "allocate": cmd_allocate,
+     "allocate": cmd_allocate, "rank": cmd_rank,
      "cancel-all": cmd_cancel_all, "report": cmd_report}[args.cmd](args, cfg)
 
 
