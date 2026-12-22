@@ -146,6 +146,7 @@ taker:
   # The best price usually shows only ~$2.50, so this is what lets a trip use the cash we have.
   # Worst-case cost per trip = (spread + 2 x sweep) x size, checked against the daily budget.
   sweep_bps: 0                # off: in November it cost ~4x more per point for the same points/hour
+  unstick_secs: 45            # while budget is left, taker-sell shares held longer than this
   sell_retries: 2             # if the sell leg doesn't fully fill, retry the rest at a fresh bid
   fill_wait_secs: 2.5         # how long a taker leg may rest before the remainder is cancelled
   cancel_confirm_secs: 6.0    # self-trade guard: wait this long for our cancels to be confirmed

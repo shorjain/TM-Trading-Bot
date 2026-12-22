@@ -80,6 +80,8 @@ class TakerCfg:
     extra_books: list = field(default_factory=list)
     extra_book_cooldown_secs: float = 5.0
     sell_retries: int = 2
+    no_bid_wait_secs: float = 1.0
+    unstick_secs: float = 45.0
     sweep_bps: Decimal = D(0)
     fee_bps: Decimal = D(10)
     budget_by_day: dict = field(default_factory=dict)

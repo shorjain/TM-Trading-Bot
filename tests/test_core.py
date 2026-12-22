@@ -698,7 +698,8 @@ def test_cash_is_reserved_for_taker_trips(cfg):
     cfg.taker.cash_reserve_pct = D("0.5")
     bot = Bot(cfg, fake_feed(books), PaperExecutor(D(20)), Ledger(path="/tmp/tmbot-res.jsonl"), "t",
               log=lambda *_: None, log_dir="/tmp/tmbot-res-logs")
-    used = lambda: sum(a.quote.notional for a in bot.plan(books) if a.kind == "place")
+    used = lambda: sum(a.quote.notional for a in bot.plan(books, now=datetime(2026, 12, 22, 11, tzinfo=ET))
+                       if a.kind == "place")
     assert used() < D(10)
     bot.taker._spent = D(25)                                    # budget used: makers get all the cash
     assert used() > D(9.5)
@@ -774,3 +775,29 @@ def test_runner_restarts_after_crash_and_freeze_then_cancels(tmp_path, monkeypat
     log = (tmp_path / "logs/runner.log").read_text()
     assert len(runs) >= 3 and "exited (code 1)" in log and "WATCHDOG" in log
     assert len((tmp_path / "cancelled").read_text()) == 2              # after the freeze, and at the end
+
+
+def test_stuck_shares_are_sold_so_trips_can_continue(cfg):
+    good = book(sym="AMDC", bid="475.243", ask="475.244", ref="475.24")
+    books = {"AMDC": good}
+    ex = PaperExecutor(D(500))
+    bot = taker_first_bot(cfg, books, ex, "stuck1")
+    cfg.books = ["AMDC"]                                        # maker quotes on, like December
+    cfg.taker.no_bid_wait_secs = 0
+    n = []
+
+    def fresh(sym):                                             # the bid vanishes right after our buy
+        n.append(1)
+        return good if len(n) <= 2 or any(f.side == "buy" for f in bot.ledger.fills) is False else \
+            book(sym="AMDC", bid=None, ask="475.244", ref="475.24")
+
+    bot.feed.fresh = fresh
+    assert bot.taker.round_trip("AMDC") and bot.leftover("AMDC") > 0
+    bot.feed.fresh = lambda s: good
+    assert not bot.taker.flatten(books)                         # just bought: give the maker ask a chance
+    bot.taker.held_since["AMDC"] -= 60
+    assert bot.taker.maybe_trade(books) and bot.leftover("AMDC") == 0
+    ex.holdings["AMDC"] = D("0.024")
+    bot.taker.held_since["AMDC"] = 0
+    bot.taker._spent = cfg.taker.daily_cost_budget_usd          # no budget (Dec 23+): makers handle it
+    assert not bot.taker.flatten(books)

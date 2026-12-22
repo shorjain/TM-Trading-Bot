@@ -45,6 +45,7 @@ class TakerEngine:
         self.last_trade: dict[str, float] = {}
         self.path = Path(bot.log_dir) / "taker.jsonl"
         self._stop_note = ""
+        self.held_since: dict[str, float] = {}
         self.trip_day, self.trip_cost_sum, self.trip_fee_sum = "", D(0), D(0)
         self._load_today()
 
@@ -213,7 +214,9 @@ class TakerEngine:
         for attempt in range(1 + max(self.cfg.sell_retries, 0)):
             fb = bot.feed.fresh(sym)
             if not fb or not fb.bid:
-                break
+                bot.log(f"  . taker {sym}: no bid to sell to right now")
+                time.sleep(self.cfg.no_bid_wait_secs)
+                continue
             limit = self.sell_limit(fb.bid)
             rest = round_qty(qty - sold, limit)
             if not meets_min_notional(rest, limit):
@@ -237,15 +240,29 @@ class TakerEngine:
     def flatten(self, books: dict) -> bool:
         """Taker-first mode: sell leftover shares on taker-only books at the bid (sub-$1 dust is
         ignored). Runs before new round trips and even when the taker budget is used up, since it
-        reduces risk. Skips books wider than risk.max_book_spread_bps. True if it acted."""
+        reduces risk. Skips books wider than risk.max_book_spread_bps. True if it acted.
+
+        With maker quotes on: while there is taker budget left, shares held longer than
+        `unstick_secs` are sold too (only on tight books), so a trip whose sell didn't go
+        through can't tie up the cash. The sale costs no more per point than a normal trip."""
         bot = self.bot
-        if not bot.cfg.taker_first():
-            return False
-        for sym in bot.cfg.taker_only_books():
+        first = bot.cfg.taker_first()
+        ready = bot.cfg.taker_only_books()
+        if not first:
+            now, ready = time.time(), []
+            for sym in bot.cfg.all_books():
+                if bot.leftover(sym) <= 0:
+                    self.held_since.pop(sym, None)
+                elif now - self.held_since.setdefault(sym, now) >= self.cfg.unstick_secs:
+                    ready.append(sym)
+            if self.budget_left() <= 0:
+                return False
+        max_spread = bot.cfg.risk.max_book_spread_bps if first else self.cfg.max_spread_bps
+        for sym in ready:
             b = books.get(sym)
             if b is None or not b.bid or not b.ask or b.spread_bps is None:
                 continue
-            if b.spread_bps > bot.cfg.risk.max_book_spread_bps:
+            if b.spread_bps > max_spread:
                 continue
             qty = bot.leftover(sym, b.bid)
             if qty <= 0 or not self.clear_book(sym):
